@@ -120,7 +120,7 @@ async fn run_command_under_sandbox(
     codex_linux_sandbox_exe: Option<PathBuf>,
     sandbox_type: SandboxType,
     log_denials: bool,
-    allow_unix_sockets: &[PathBuf],
+    _allow_unix_sockets: &[PathBuf],
 ) -> anyhow::Result<()> {
     let config = load_debug_sandbox_config(
         config_overrides
@@ -264,7 +264,7 @@ async fn run_command_under_sandbox(
                 sandbox_policy_cwd.as_path(),
                 /*enforce_managed_network*/ false,
                 network.as_ref(),
-                allow_unix_sockets,
+                _allow_unix_sockets,
             );
             let network_policy = config.permissions.network_sandbox_policy;
             spawn_debug_sandbox_child(
