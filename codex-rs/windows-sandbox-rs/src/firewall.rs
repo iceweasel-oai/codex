@@ -317,14 +317,16 @@ fn configure_rule(rule: &INetFwRule3, spec: &BlockRuleSpec<'_>) -> Result<()> {
                     format!("SetRemoteAddresses failed: {err:?}"),
                 ))
             })?;
-        let remote_ports = spec.remote_ports.unwrap_or("*");
-        rule.SetRemotePorts(&BSTR::from(remote_ports))
-            .map_err(|err| {
-                anyhow::Error::new(SetupFailure::new(
-                    SetupErrorCode::HelperFirewallRuleCreateOrAddFailed,
-                    format!("SetRemotePorts failed: {err:?}"),
-                ))
-            })?;
+        if firewall_rule_supports_remote_ports(spec.protocol) {
+            let remote_ports = spec.remote_ports.unwrap_or("*");
+            rule.SetRemotePorts(&BSTR::from(remote_ports))
+                .map_err(|err| {
+                    anyhow::Error::new(SetupFailure::new(
+                        SetupErrorCode::HelperFirewallRuleCreateOrAddFailed,
+                        format!("SetRemotePorts failed: {err:?}"),
+                    ))
+                })?;
+        }
         rule.SetLocalUserAuthorizedList(&BSTR::from(spec.local_user_spec))
             .map_err(|err| {
                 anyhow::Error::new(SetupFailure::new(
@@ -352,6 +354,13 @@ fn configure_rule(rule: &INetFwRule3, spec: &BlockRuleSpec<'_>) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+fn firewall_rule_supports_remote_ports(protocol: i32) -> bool {
+    matches!(
+        protocol,
+        value if value == NET_FW_IP_PROTOCOL_TCP.0 || value == NET_FW_IP_PROTOCOL_UDP.0
+    )
 }
 
 fn blocked_loopback_tcp_remote_ports(proxy_ports: &[u16]) -> Option<String> {
@@ -384,6 +393,27 @@ fn blocked_loopback_tcp_remote_ports(proxy_ports: &[u16]) -> Option<String> {
         None
     } else {
         Some(blocked_ranges.join(","))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NET_FW_IP_PROTOCOL_ANY;
+    use super::NET_FW_IP_PROTOCOL_TCP;
+    use super::NET_FW_IP_PROTOCOL_UDP;
+    use super::firewall_rule_supports_remote_ports;
+
+    #[test]
+    fn remote_ports_are_only_configured_for_transport_protocol_rules() {
+        assert!(firewall_rule_supports_remote_ports(
+            NET_FW_IP_PROTOCOL_TCP.0
+        ));
+        assert!(firewall_rule_supports_remote_ports(
+            NET_FW_IP_PROTOCOL_UDP.0
+        ));
+        assert!(!firewall_rule_supports_remote_ports(
+            NET_FW_IP_PROTOCOL_ANY.0
+        ));
     }
 }
 
