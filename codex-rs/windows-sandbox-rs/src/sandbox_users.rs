@@ -12,6 +12,8 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
+use std::ptr;
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::LocalFree;
@@ -33,6 +35,13 @@ use windows_sys::Win32::Security::GetLengthSid;
 use windows_sys::Win32::Security::LookupAccountNameW;
 use windows_sys::Win32::Security::LookupAccountSidW;
 use windows_sys::Win32::Security::SID_NAME_USE;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::CreateProcessWithLogonW;
+use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+use windows_sys::Win32::System::Threading::LOGON_WITH_PROFILE;
+use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
+use windows_sys::Win32::System::Threading::STARTUPINFOW;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use codex_windows_sandbox::SETUP_VERSION;
 use codex_windows_sandbox::SetupErrorCode;
@@ -50,6 +59,7 @@ const SID_USERS: &str = "S-1-5-32-545";
 const SID_AUTHENTICATED_USERS: &str = "S-1-5-11";
 const SID_EVERYONE: &str = "S-1-1-0";
 const SID_SYSTEM: &str = "S-1-5-18";
+const PROFILE_BOOTSTRAP_TIMEOUT_MS: u32 = 30_000;
 
 pub fn ensure_sandbox_users_group(log: &mut File) -> Result<()> {
     ensure_local_group(SANDBOX_USERS_GROUP, SANDBOX_USERS_GROUP_COMMENT, log)
@@ -76,6 +86,8 @@ pub fn provision_sandbox_users(
     let online_password = random_password();
     ensure_sandbox_user(offline_username, &offline_password, log)?;
     ensure_sandbox_user(online_username, &online_password, log)?;
+    ensure_user_profile_initialized(offline_username, &offline_password, log)?;
+    ensure_user_profile_initialized(online_username, &online_password, log)?;
     write_secrets(
         codex_home,
         offline_username,
@@ -91,6 +103,119 @@ pub fn provision_sandbox_users(
 pub fn ensure_sandbox_user(username: &str, password: &str, log: &mut File) -> Result<()> {
     ensure_local_user(username, password, log)?;
     ensure_local_group_member(SANDBOX_USERS_GROUP, username)?;
+    Ok(())
+}
+
+fn sandbox_profile_dir(username: &str) -> PathBuf {
+    let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    sandbox_profile_dir_from_system_drive(&system_drive, username)
+}
+
+fn sandbox_profile_dir_from_system_drive(system_drive: &str, username: &str) -> PathBuf {
+    PathBuf::from(system_drive).join("Users").join(username)
+}
+
+fn ensure_user_profile_initialized(username: &str, password: &str, log: &mut File) -> Result<()> {
+    let profile_dir = sandbox_profile_dir(username);
+    if profile_dir.exists() {
+        super::log_line(
+            log,
+            &format!(
+                "profile bootstrap skipped for {username}; {} already exists",
+                profile_dir.display()
+            ),
+        )?;
+        return Ok(());
+    }
+
+    super::log_line(
+        log,
+        &format!("bootstrapping Windows profile for sandbox user {username}"),
+    )?;
+    bootstrap_user_profile(username, password)?;
+    if !profile_dir.exists() {
+        return Err(anyhow::Error::new(SetupFailure::new(
+            SetupErrorCode::HelperUserCreateOrUpdateFailed,
+            format!(
+                "profile bootstrap completed for {username} but {} was not created",
+                profile_dir.display()
+            ),
+        )));
+    }
+    super::log_line(
+        log,
+        &format!(
+            "profile bootstrap completed for {username}; {} is ready",
+            profile_dir.display()
+        ),
+    )?;
+    Ok(())
+}
+
+fn bootstrap_user_profile(username: &str, password: &str) -> Result<()> {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let cmd_exe = PathBuf::from(system_root).join("System32").join("cmd.exe");
+    let cmd_exe_w = to_wide(cmd_exe.as_os_str());
+    let mut cmdline = to_wide(format!("\"{}\" /c exit", cmd_exe.display()));
+    let username_w = to_wide(username);
+    let domain_w = to_wide(".");
+    let password_w = to_wide(password);
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let spawn_ok = unsafe {
+        CreateProcessWithLogonW(
+            username_w.as_ptr(),
+            domain_w.as_ptr(),
+            password_w.as_ptr(),
+            LOGON_WITH_PROFILE,
+            cmd_exe_w.as_ptr(),
+            cmdline.as_mut_ptr(),
+            CREATE_NO_WINDOW,
+            ptr::null(),
+            ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if spawn_ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(anyhow::Error::new(SetupFailure::new(
+            SetupErrorCode::HelperUserCreateOrUpdateFailed,
+            format!("CreateProcessWithLogonW profile bootstrap failed for {username}: {err}"),
+        )));
+    }
+
+    let wait_status = unsafe { WaitForSingleObject(pi.hProcess, PROFILE_BOOTSTRAP_TIMEOUT_MS) };
+    let mut exit_code: u32 = 0;
+    let exit_code_ok = unsafe { GetExitCodeProcess(pi.hProcess, &mut exit_code) };
+    unsafe {
+        if pi.hThread != 0 {
+            CloseHandle(pi.hThread);
+        }
+        if pi.hProcess != 0 {
+            CloseHandle(pi.hProcess);
+        }
+    }
+    if wait_status != 0 {
+        return Err(anyhow::Error::new(SetupFailure::new(
+            SetupErrorCode::HelperUserCreateOrUpdateFailed,
+            format!("profile bootstrap wait failed for {username}: {wait_status}"),
+        )));
+    }
+    if exit_code_ok == 0 {
+        let err = unsafe { GetLastError() };
+        return Err(anyhow::Error::new(SetupFailure::new(
+            SetupErrorCode::HelperUserCreateOrUpdateFailed,
+            format!("GetExitCodeProcess failed after profile bootstrap for {username}: {err}"),
+        )));
+    }
+    if exit_code != 0 {
+        return Err(anyhow::Error::new(SetupFailure::new(
+            SetupErrorCode::HelperUserCreateOrUpdateFailed,
+            format!("profile bootstrap command exited with {exit_code} for {username}"),
+        )));
+    }
     Ok(())
 }
 
@@ -256,6 +381,20 @@ fn well_known_sid_str(name: &str) -> Option<&'static str> {
         "Everyone" => Some(SID_EVERYONE),
         "SYSTEM" => Some(SID_SYSTEM),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sandbox_profile_dir_from_system_drive;
+    use std::path::PathBuf;
+
+    #[test]
+    fn sandbox_profile_dir_uses_users_subdir() {
+        assert_eq!(
+            sandbox_profile_dir_from_system_drive("D:", "CodexSandboxOnline"),
+            PathBuf::from(r"D:\Users\CodexSandboxOnline")
+        );
     }
 }
 
