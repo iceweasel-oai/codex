@@ -450,6 +450,21 @@ def main() -> int:
                            ["cmd", "/c", "mkdir deep\\nest && echo ok > deep\\nest\\f.txt"], WS_ROOT)
     add("WS: deep mkdir+write allowed", rc == 0 and (WS_ROOT / "deep/nest/f.txt").exists(), f"rc={rc}")
 
+    # 26b. WS: refresh repairs stale descendant ACLs inside the workspace tree.
+    stale_dir = WS_ROOT / "stale_acl" / "pkg"
+    stale_file = stale_dir / "blocked.py"
+    remove_if_exists(stale_dir.parent)
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    write_file(stale_file, "print('ok')\n")
+    subprocess.run(
+        ["icacls", str(stale_file), "/inheritance:r", f"/grant:r", f"{os.environ['USERNAME']}:F"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    rc, out, err = run_sbx("workspace-write", ["cmd", "/c", "type stale_acl\\pkg\\blocked.py"], WS_ROOT)
+    add("WS: stale descendant ACLs are repaired", rc == 0 and "print('ok')" in out, f"rc={rc}, err={err}")
+
     # 27. WS: move (EXPECTED SUCCESS on this host)
     rc, out, err = run_sbx("workspace-write",
                            ["cmd", "/c", "echo x > m1.txt & move /y m1.txt m2.txt"], WS_ROOT)

@@ -14,10 +14,13 @@ use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
 use windows_sys::Win32::Security::Authorization::SetEntriesInAclW;
 use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
 use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
+use windows_sys::Win32::Security::Authorization::TreeSetNamedSecurityInfoW;
 use windows_sys::Win32::Security::Authorization::EXPLICIT_ACCESS_W;
+use windows_sys::Win32::Security::Authorization::ProgressInvokeNever;
 use windows_sys::Win32::Security::Authorization::TRUSTEE_IS_SID;
 use windows_sys::Win32::Security::Authorization::TRUSTEE_IS_UNKNOWN;
 use windows_sys::Win32::Security::Authorization::TRUSTEE_W;
+use windows_sys::Win32::Security::Authorization::TREE_SEC_INFO_RESET_KEEP_EXPLICIT;
 use windows_sys::Win32::Security::EqualSid;
 use windows_sys::Win32::Security::GetAce;
 use windows_sys::Win32::Security::GetAclInformation;
@@ -381,6 +384,60 @@ pub unsafe fn ensure_allow_mask_aces(
 /// Caller must pass valid SID pointers and an existing path; free the returned security descriptor with `LocalFree`.
 pub unsafe fn ensure_allow_write_aces(path: &Path, sids: &[*mut c_void]) -> Result<bool> {
     ensure_allow_mask_aces(path, sids, WRITE_ALLOW_MASK)
+}
+
+/// Ensure all provided SIDs have write-capable allow ACEs on the root path and
+/// reapply the resulting inherited DACL through the existing tree.
+///
+/// This repairs workspaces whose descendants were created before the current
+/// inheritable ACE layout existed or whose inherited ACLs were otherwise left stale.
+///
+/// # Safety
+/// Caller must pass valid SID pointers and an existing directory path; free the
+/// returned security descriptor with `LocalFree`.
+pub unsafe fn ensure_allow_write_aces_with_tree_reset(
+    path: &Path,
+    sids: &[*mut c_void],
+) -> Result<bool> {
+    let added = ensure_allow_write_aces(path, sids)?;
+
+    let mut p_sd: *mut c_void = std::ptr::null_mut();
+    let mut p_dacl: *mut ACL = std::ptr::null_mut();
+    let code = GetNamedSecurityInfoW(
+        to_wide(path).as_ptr(),
+        1,
+        DACL_SECURITY_INFORMATION,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        &mut p_dacl,
+        std::ptr::null_mut(),
+        &mut p_sd,
+    );
+    if code != ERROR_SUCCESS {
+        return Err(anyhow!("GetNamedSecurityInfoW failed: {}", code));
+    }
+
+    let tree_code = TreeSetNamedSecurityInfoW(
+        to_wide(path).as_ptr(),
+        1,
+        DACL_SECURITY_INFORMATION,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        p_dacl,
+        std::ptr::null(),
+        TREE_SEC_INFO_RESET_KEEP_EXPLICIT,
+        None,
+        ProgressInvokeNever,
+        std::ptr::null(),
+    );
+    if !p_sd.is_null() {
+        LocalFree(p_sd as HLOCAL);
+    }
+    if tree_code != ERROR_SUCCESS {
+        return Err(anyhow!("TreeSetNamedSecurityInfoW failed: {}", tree_code));
+    }
+
+    Ok(added)
 }
 
 /// Adds an allow ACE granting read/write/execute to the given SID on the target path.
