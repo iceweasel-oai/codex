@@ -35,6 +35,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::ffi::c_void;
+use std::fs;
 use std::fs::File;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
@@ -130,6 +131,34 @@ fn spawn_read_acl_helper(payload: &Payload, _log: &mut File) -> Result<()> {
         .spawn()
         .context("spawn read ACL helper")?;
     Ok(())
+}
+
+fn collect_existing_paths(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = vec![root.to_path_buf()];
+    if !root.is_dir() {
+        return Ok(paths);
+    }
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in
+            fs::read_dir(&dir).with_context(|| format!("read_dir failed for {}", dir.display()))?
+        {
+            let entry =
+                entry.with_context(|| format!("read_dir entry failed for {}", dir.display()))?;
+            let path = entry.path();
+            paths.push(path.clone());
+
+            let metadata = entry
+                .metadata()
+                .with_context(|| format!("metadata failed for {}", path.display()))?;
+            if metadata.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+
+    Ok(paths)
 }
 
 struct ReadAclSubjects<'a> {
@@ -643,6 +672,7 @@ fn run_setup_full(payload: &Payload, log: &mut File, sbx_dir: &Path) -> Result<(
     let write_mask =
         FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE | FILE_DELETE_CHILD;
     let mut grant_tasks: Vec<PathBuf> = Vec::new();
+    let mut seen_grant_paths: HashSet<PathBuf> = HashSet::new();
 
     let mut seen_write_roots: HashSet<PathBuf> = HashSet::new();
     let canonical_command_cwd = canonicalize_path(&payload.command_cwd);
@@ -658,7 +688,6 @@ fn run_setup_full(payload: &Payload, log: &mut File, sbx_dir: &Path) -> Result<(
             )?;
             continue;
         }
-        let mut need_grant = false;
         let is_command_cwd = is_command_cwd_root(root, &canonical_command_cwd);
         let cap_label = if is_command_cwd {
             "workspace_cap"
@@ -670,43 +699,90 @@ fn run_setup_full(payload: &Payload, log: &mut File, sbx_dir: &Path) -> Result<(
         } else {
             cap_psid
         };
-        for (label, psid) in [
-            ("sandbox_group", sandbox_group_psid),
-            (cap_label, cap_psid_for_root),
-        ] {
-            let has =
-                match path_mask_allows(root, &[psid], write_mask, /*require_all_bits*/ true) {
+        let existing_paths = match collect_existing_paths(root) {
+            Ok(paths) => paths,
+            Err(err) => {
+                refresh_errors.push(format!(
+                    "enumerating existing write-root descendants failed on {}: {err}",
+                    root.display()
+                ));
+                log_line(
+                    log,
+                    &format!(
+                        "enumerating existing write-root descendants failed on {}: {err}; falling back to root-only repair",
+                        root.display()
+                    ),
+                )?;
+                vec![root.clone()]
+            }
+        };
+
+        let mut root_grant_logged = false;
+        for candidate in existing_paths {
+            let mut need_grant = false;
+            for (label, psid) in [
+                ("sandbox_group", sandbox_group_psid),
+                (cap_label, cap_psid_for_root),
+            ] {
+                let has = match path_mask_allows(
+                    &candidate,
+                    &[psid],
+                    write_mask,
+                    /*require_all_bits*/ true,
+                ) {
                     Ok(h) => h,
                     Err(e) => {
                         refresh_errors.push(format!(
                             "write mask check failed on {} for {label}: {}",
-                            root.display(),
+                            candidate.display(),
                             e
                         ));
                         log_line(
                             log,
                             &format!(
                                 "write mask check failed on {} for {label}: {}; continuing",
-                                root.display(),
+                                candidate.display(),
                                 e
                             ),
                         )?;
                         false
                     }
                 };
-            if !has {
-                need_grant = true;
+                if !has {
+                    need_grant = true;
+                }
+            }
+
+            if need_grant && seen_grant_paths.insert(candidate.clone()) {
+                if candidate == *root {
+                    log_line(
+                        log,
+                        &format!(
+                            "granting write ACE to {} for sandbox group and capability SID",
+                            root.display()
+                        ),
+                    )?;
+                    root_grant_logged = true;
+                }
+                grant_tasks.push(candidate);
             }
         }
-        if need_grant {
-            log_line(
-                log,
-                &format!(
-                    "granting write ACE to {} for sandbox group and capability SID",
-                    root.display()
-                ),
-            )?;
-            grant_tasks.push(root.clone());
+
+        if !root_grant_logged {
+            let descendant_repairs = grant_tasks
+                .iter()
+                .filter(|path| path.starts_with(root) && **path != *root)
+                .count();
+            if descendant_repairs > 0 {
+                log_line(
+                    log,
+                    &format!(
+                        "repairing write ACEs on {} existing descendants under {}",
+                        descendant_repairs,
+                        root.display()
+                    ),
+                )?;
+            }
         }
     }
 
@@ -901,4 +977,27 @@ fn run_setup_full(payload: &Payload, log: &mut File, sbx_dir: &Path) -> Result<(
     }
     log_note("setup binary completed", Some(sbx_dir));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_existing_paths;
+    use tempfile::tempdir;
+
+    #[test]
+    fn collect_existing_paths_includes_root_and_descendants() {
+        let temp = tempdir().expect("tempdir");
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("nested")).expect("create dirs");
+        std::fs::write(root.join("top.txt"), "top").expect("write top file");
+        std::fs::write(root.join("nested").join("child.txt"), "child").expect("write child file");
+
+        let mut paths = collect_existing_paths(&root).expect("collect paths");
+        paths.sort();
+
+        assert!(paths.contains(&root));
+        assert!(paths.contains(&root.join("nested")));
+        assert!(paths.contains(&root.join("top.txt")));
+        assert!(paths.contains(&root.join("nested").join("child.txt")));
+    }
 }
