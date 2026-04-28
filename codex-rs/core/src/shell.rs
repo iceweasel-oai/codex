@@ -1,5 +1,7 @@
 use crate::shell_detect::detect_shell_type;
 use crate::shell_snapshot::ShellSnapshot;
+use codex_shell_command::powershell::try_find_powershell_executable_blocking;
+use codex_shell_command::powershell::try_find_pwsh_executable_blocking;
 use serde::Deserialize;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -227,14 +229,54 @@ fn get_sh_shell(path: Option<&PathBuf>) -> Option<Shell> {
     })
 }
 
-fn get_powershell_shell(path: Option<&PathBuf>) -> Option<Shell> {
-    let shell_path = get_shell_path(
+#[cfg(windows)]
+fn resolve_powershell_shell_path(path: Option<&PathBuf>) -> Option<PathBuf> {
+    resolve_powershell_shell_path_with_resolvers(
+        path,
+        || try_find_pwsh_executable_blocking().map(Into::into),
+        || try_find_powershell_executable_blocking().map(Into::into),
+    )
+}
+
+#[cfg(windows)]
+fn resolve_powershell_shell_path_with_resolvers<PwshResolver, PowerShellResolver>(
+    path: Option<&PathBuf>,
+    pwsh_resolver: PwshResolver,
+    powershell_resolver: PowerShellResolver,
+) -> Option<PathBuf>
+where
+    PwshResolver: FnOnce() -> Option<PathBuf>,
+    PowerShellResolver: FnOnce() -> Option<PathBuf>,
+{
+    // Respect an explicit shell path, otherwise prefer a verified .exe over a
+    // PATH shim such as WindowsApps\\pwsh.cmd that can fail to spawn.
+    path.and_then(file_exists)
+        .or_else(pwsh_resolver)
+        .or_else(powershell_resolver)
+        .or_else(|| {
+            get_shell_path(
+                ShellType::PowerShell,
+                path,
+                "pwsh",
+                vec![r#"C:\Program Files\PowerShell\7\pwsh.exe"#],
+            )
+        })
+        .or_else(|| get_shell_path(ShellType::PowerShell, path, "powershell", vec![]))
+}
+
+#[cfg(not(windows))]
+fn resolve_powershell_shell_path(path: Option<&PathBuf>) -> Option<PathBuf> {
+    get_shell_path(
         ShellType::PowerShell,
         path,
         "pwsh",
         vec!["/usr/local/bin/pwsh"],
     )
-    .or_else(|| get_shell_path(ShellType::PowerShell, path, "powershell", vec![]));
+    .or_else(|| get_shell_path(ShellType::PowerShell, path, "powershell", vec![]))
+}
+
+fn get_powershell_shell(path: Option<&PathBuf>) -> Option<Shell> {
+    let shell_path = resolve_powershell_shell_path(path);
 
     shell_path.map(|shell_path| Shell {
         shell_type: ShellType::PowerShell,

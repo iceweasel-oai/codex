@@ -1,6 +1,8 @@
 use super::*;
 use std::path::PathBuf;
 use std::process::Command;
+#[cfg(windows)]
+use tempfile::tempdir;
 
 #[test]
 #[cfg(target_os = "macos")]
@@ -165,4 +167,45 @@ fn finds_powershell() {
     let shell_path = powershell_shell.shell_path;
 
     assert!(shell_path.ends_with("pwsh.exe") || shell_path.ends_with("powershell.exe"));
+}
+
+#[test]
+#[cfg(windows)]
+fn prefers_verified_pwsh_exe_over_powershell_fallback() {
+    let shell_path = resolve_powershell_shell_path_with_resolvers(
+        None,
+        || Some(PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe")),
+        || {
+            Some(PathBuf::from(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            ))
+        },
+    )
+    .expect("powershell path");
+
+    assert_eq!(
+        shell_path,
+        PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe")
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn explicit_powershell_path_is_preserved() {
+    let dir = tempdir().expect("tempdir");
+    let provided = dir.path().join("pwsh.exe");
+    std::fs::write(&provided, b"").expect("create placeholder executable");
+
+    let shell_path = resolve_powershell_shell_path_with_resolvers(
+        Some(&provided),
+        || Some(PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe")),
+        || {
+            Some(PathBuf::from(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            ))
+        },
+    )
+    .expect("powershell path");
+
+    assert_eq!(shell_path, provided);
 }
