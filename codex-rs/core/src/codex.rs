@@ -1540,6 +1540,7 @@ impl Session {
         })
         .with_unified_exec_shell_mode_for_session(
             crate::tools::spec::tool_user_shell_type(user_shell),
+            Some(&user_shell.shell_path),
             shell_zsh_path,
             main_execve_wrapper_exe,
         )
@@ -5836,6 +5837,7 @@ async fn spawn_review_thread(
     })
     .with_unified_exec_shell_mode_for_session(
         crate::tools::spec::tool_user_shell_type(sess.services.user_shell.as_ref()),
+        Some(&sess.services.user_shell.shell_path),
         sess.services.shell_zsh_path.as_ref(),
         sess.services.main_execve_wrapper_exe.as_ref(),
     )

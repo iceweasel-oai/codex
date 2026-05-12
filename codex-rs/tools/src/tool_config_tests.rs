@@ -105,6 +105,7 @@ fn shell_zsh_fork_prefers_shell_command_over_unified_exec() {
         tools_config
             .with_unified_exec_shell_mode_for_session(
                 ToolUserShellType::Zsh,
+                Some(&PathBuf::from("/bin/zsh")),
                 Some(&PathBuf::from(if cfg!(windows) {
                     r"C:\opt\codex\zsh"
                 } else {
@@ -213,4 +214,40 @@ fn image_generation_requires_feature_and_supported_model() {
     assert!(supported_tools_config.image_gen_tool);
     assert!(!auth_disallowed_tools_config.image_gen_tool);
     assert!(!unsupported_tools_config.image_gen_tool);
+}
+
+#[test]
+fn unix_style_shell_paths_disable_unified_exec_on_windows() {
+    let model_info = model_info();
+    let mut features = Features::with_defaults();
+    features.enable(Feature::UnifiedExec);
+
+    let available_models = Vec::new();
+    let tools_config = ToolsConfig::new(&ToolsConfigParams {
+        model_info: &model_info,
+        available_models: &available_models,
+        features: &features,
+        image_generation_tool_auth_allowed: true,
+        web_search_mode: Some(WebSearchMode::Cached),
+        session_source: SessionSource::Cli,
+        sandbox_policy: &SandboxPolicy::DangerFullAccess,
+        windows_sandbox_level: WindowsSandboxLevel::Disabled,
+    })
+    .with_unified_exec_shell_mode_for_session(
+        ToolUserShellType::Bash,
+        Some(&PathBuf::from("/bin/bash")),
+        None,
+        None,
+    );
+
+    assert_eq!(
+        tools_config.shell_type,
+        if cfg!(windows) {
+            ConfigShellToolType::ShellCommand
+        } else if codex_utils_pty::conpty_supported() {
+            ConfigShellToolType::UnifiedExec
+        } else {
+            ConfigShellToolType::ShellCommand
+        }
+    );
 }

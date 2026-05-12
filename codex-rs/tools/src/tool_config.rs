@@ -280,9 +280,22 @@ impl ToolsConfig {
     pub fn with_unified_exec_shell_mode_for_session(
         mut self,
         user_shell_type: ToolUserShellType,
+        user_shell_path: Option<&PathBuf>,
         shell_zsh_path: Option<&PathBuf>,
         main_execve_wrapper_exe: Option<&PathBuf>,
     ) -> Self {
+        if cfg!(windows)
+            && self.shell_type == ConfigShellToolType::UnifiedExec
+            && matches!(
+                user_shell_type,
+                ToolUserShellType::Zsh | ToolUserShellType::Bash | ToolUserShellType::Sh
+            )
+            && user_shell_path
+                .and_then(|path| path.to_str())
+                .is_some_and(|path| path.starts_with('/'))
+        {
+            self.shell_type = ConfigShellToolType::ShellCommand;
+        }
         self.unified_exec_shell_mode = UnifiedExecShellMode::for_session(
             self.shell_command_backend,
             user_shell_type,

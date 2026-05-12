@@ -625,6 +625,7 @@ fn shell_zsh_fork_prefers_shell_command_over_unified_exec() {
         tools_config
             .with_unified_exec_shell_mode_for_session(
                 tool_user_shell_type(&user_shell),
+                Some(&user_shell.shell_path),
                 Some(&PathBuf::from(if cfg!(windows) {
                     r"C:\opt\codex\zsh"
                 } else {
