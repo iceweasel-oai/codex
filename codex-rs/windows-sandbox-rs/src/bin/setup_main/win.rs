@@ -84,6 +84,8 @@ struct Payload {
     codex_home: PathBuf,
     command_cwd: PathBuf,
     read_roots: Vec<PathBuf>,
+    #[serde(default)]
+    read_traverse_roots: Vec<PathBuf>,
     write_roots: Vec<PathBuf>,
     #[serde(default)]
     deny_read_paths: Vec<PathBuf>,
@@ -499,7 +501,7 @@ fn run_read_acl_only(payload: &Payload, log: &mut File) -> Result<()> {
     let sandbox_group_sid = resolve_sandbox_users_group_sid()?;
     let sandbox_group_psid = sid_bytes_to_psid(&sandbox_group_sid)?;
     let mut refresh_errors: Vec<String> = Vec::new();
-    if !payload.read_roots.is_empty() {
+    if !payload.read_roots.is_empty() || !payload.read_traverse_roots.is_empty() {
         let users_sid = resolve_sid("Users")?;
         let users_psid = sid_bytes_to_psid(&users_sid)?;
         let auth_sid = resolve_sid("Authenticated Users")?;
@@ -519,6 +521,15 @@ fn run_read_acl_only(payload: &Payload, log: &mut File) -> Result<()> {
             FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
             "read",
             OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        )?;
+        apply_read_acls(
+            &payload.read_traverse_roots,
+            &subjects,
+            log,
+            &mut refresh_errors,
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            "traversal-read",
+            0,
         )?;
         unsafe {
             if !users_psid.is_null() {

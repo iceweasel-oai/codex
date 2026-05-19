@@ -36,7 +36,7 @@ use windows_sys::Win32::Security::CheckTokenMembership;
 use windows_sys::Win32::Security::FreeSid;
 use windows_sys::Win32::Security::SECURITY_NT_AUTHORITY;
 
-pub const SETUP_VERSION: u32 = 5;
+pub const SETUP_VERSION: u32 = 6;
 pub const OFFLINE_USERNAME: &str = "CodexSandboxOffline";
 pub const ONLINE_USERNAME: &str = "CodexSandboxOnline";
 const ERROR_CANCELLED: u32 = 1223;
@@ -170,7 +170,7 @@ fn run_setup_refresh_inner(
     ) {
         return Ok(());
     }
-    let (read_roots, write_roots) = build_payload_roots(&request, &overrides);
+    let (read_roots, read_traverse_roots, write_roots) = build_payload_roots(&request, &overrides);
     let deny_read_paths = build_payload_deny_read_paths(overrides.deny_read_paths);
     let deny_write_paths = build_payload_deny_write_paths(&request, overrides.deny_write_paths);
     let network_identity =
@@ -183,6 +183,7 @@ fn run_setup_refresh_inner(
         codex_home: request.codex_home.to_path_buf(),
         command_cwd: request.command_cwd.to_path_buf(),
         read_roots,
+        read_traverse_roots,
         write_roots,
         deny_read_paths,
         deny_write_paths,
@@ -441,6 +442,8 @@ struct ElevationPayload {
     codex_home: PathBuf,
     command_cwd: PathBuf,
     read_roots: Vec<PathBuf>,
+    #[serde(default)]
+    read_traverse_roots: Vec<PathBuf>,
     write_roots: Vec<PathBuf>,
     #[serde(default)]
     deny_read_paths: Vec<PathBuf>,
@@ -746,7 +749,7 @@ pub fn run_elevated_setup(
             format!("failed to create sandbox dir {}: {err}", sbx_dir.display()),
         )
     })?;
-    let (read_roots, write_roots) = build_payload_roots(&request, &overrides);
+    let (read_roots, read_traverse_roots, write_roots) = build_payload_roots(&request, &overrides);
     let deny_read_paths = build_payload_deny_read_paths(overrides.deny_read_paths);
     let deny_write_paths = build_payload_deny_write_paths(&request, overrides.deny_write_paths);
     let network_identity =
@@ -759,6 +762,7 @@ pub fn run_elevated_setup(
         codex_home: request.codex_home.to_path_buf(),
         command_cwd: request.command_cwd.to_path_buf(),
         read_roots,
+        read_traverse_roots,
         write_roots,
         deny_read_paths,
         deny_write_paths,
@@ -780,7 +784,7 @@ pub fn run_elevated_setup(
 fn build_payload_roots(
     request: &SandboxSetupRequest<'_>,
     overrides: &SetupRootOverrides,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     let write_roots = effective_write_roots_for_setup(
         request.policy,
         request.policy_cwd,
@@ -811,7 +815,29 @@ fn build_payload_roots(
     read_roots = filter_ssh_config_dependency_roots(read_roots);
     let write_root_set: HashSet<PathBuf> = write_roots.iter().cloned().collect();
     read_roots.retain(|root| !write_root_set.contains(root));
-    (read_roots, write_roots)
+    let read_traverse_roots = collect_user_profile_traversal_roots(&read_roots, &write_roots);
+    (read_roots, read_traverse_roots, write_roots)
+}
+
+fn collect_user_profile_traversal_roots(
+    read_roots: &[PathBuf],
+    write_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let Ok(user_profile) = std::env::var("USERPROFILE") else {
+        return Vec::new();
+    };
+    let user_profile = Path::new(&user_profile);
+    let profile_key = canonical_path_key(user_profile);
+    let profile_prefix = format!("{}/", profile_key.trim_end_matches('/'));
+    let needs_profile_traversal = read_roots.iter().chain(write_roots.iter()).any(|root| {
+        let root_key = canonical_path_key(root);
+        root_key != profile_key && root_key.starts_with(&profile_prefix)
+    });
+    if needs_profile_traversal {
+        canonical_existing(&[user_profile.to_path_buf()])
+    } else {
+        Vec::new()
+    }
 }
 
 fn build_payload_deny_write_paths(
@@ -1336,7 +1362,7 @@ mod tests {
             network_access: false,
         };
 
-        let (read_roots, write_roots) = build_payload_roots(
+        let (read_roots, read_traverse_roots, write_roots) = build_payload_roots(
             &super::SandboxSetupRequest {
                 policy: &policy,
                 policy_cwd: &policy_cwd,
@@ -1360,6 +1386,7 @@ mod tests {
             dunce::canonicalize(&readable_root).expect("canonical readable root");
 
         assert_eq!(write_roots, Vec::<PathBuf>::new());
+        assert_eq!(read_traverse_roots, Vec::<PathBuf>::new());
         assert!(read_roots.contains(&expected_helper));
         assert!(!read_roots.contains(&expected_cwd));
         assert!(read_roots.contains(&expected_readable));
@@ -1384,7 +1411,7 @@ mod tests {
             network_access: false,
         };
 
-        let (read_roots, write_roots) = build_payload_roots(
+        let (read_roots, read_traverse_roots, write_roots) = build_payload_roots(
             &super::SandboxSetupRequest {
                 policy: &policy,
                 policy_cwd: &policy_cwd,
@@ -1408,6 +1435,7 @@ mod tests {
             dunce::canonicalize(&readable_root).expect("canonical readable root");
 
         assert_eq!(write_roots, Vec::<PathBuf>::new());
+        assert_eq!(read_traverse_roots, Vec::<PathBuf>::new());
         assert!(read_roots.contains(&expected_helper));
         assert!(!read_roots.contains(&expected_cwd));
         assert!(read_roots.contains(&expected_readable));
@@ -1465,7 +1493,8 @@ mod tests {
             &codex_home,
             Some(&override_roots),
         );
-        let (_read_roots, payload_write_roots) = build_payload_roots(&request, &overrides);
+        let (_read_roots, _read_traverse_roots, payload_write_roots) =
+            build_payload_roots(&request, &overrides);
 
         let expected_workspace = dunce::canonicalize(&command_cwd).expect("canonical workspace");
         let expected_extra = dunce::canonicalize(&extra_root).expect("canonical extra root");
@@ -1476,6 +1505,61 @@ mod tests {
         assert!(effective_write_roots.contains(&expected_extra));
         assert!(!effective_write_roots.contains(&forbidden_codex_home));
         assert!(!effective_write_roots.contains(&forbidden_sandbox));
+    }
+
+    #[test]
+    fn build_payload_roots_adds_profile_traversal_for_profile_children() {
+        let tmp = TempDir::new().expect("tempdir");
+        let user_profile = tmp.path().join("user-profile");
+        let codex_home = tmp.path().join("codex-home");
+        let policy_cwd = user_profile.join("workspace");
+        let command_cwd = user_profile.join("workspace");
+        let readable_root = user_profile.join("AppData").join("Local").join("pnpm");
+        fs::create_dir_all(&command_cwd).expect("create workspace");
+        fs::create_dir_all(&readable_root).expect("create readable root");
+
+        let previous_userprofile = std::env::var_os("USERPROFILE");
+        unsafe {
+            std::env::set_var("USERPROFILE", &user_profile);
+        }
+
+        let policy = SandboxPolicy::ReadOnly {
+            network_access: false,
+        };
+        let (read_roots, read_traverse_roots, write_roots) = build_payload_roots(
+            &super::SandboxSetupRequest {
+                policy: &policy,
+                policy_cwd: &policy_cwd,
+                command_cwd: &command_cwd,
+                env_map: &HashMap::new(),
+                codex_home: &codex_home,
+                proxy_enforced: false,
+            },
+            &super::SetupRootOverrides {
+                read_roots: Some(vec![readable_root.clone()]),
+                read_roots_include_platform_defaults: false,
+                write_roots: None,
+                deny_read_paths: None,
+                deny_write_paths: None,
+            },
+        );
+
+        match previous_userprofile {
+            Some(value) => unsafe {
+                std::env::set_var("USERPROFILE", value);
+            },
+            None => unsafe {
+                std::env::remove_var("USERPROFILE");
+            },
+        }
+
+        let expected_profile = dunce::canonicalize(&user_profile).expect("canonical user profile");
+        let expected_readable =
+            dunce::canonicalize(&readable_root).expect("canonical readable root");
+
+        assert_eq!(write_roots, Vec::<PathBuf>::new());
+        assert!(read_roots.contains(&expected_readable));
+        assert_eq!(read_traverse_roots, vec![expected_profile]);
     }
 
     #[test]
