@@ -36,22 +36,70 @@ if ($errors.Count -gt 0) {
     exit 0
 }
 
-function Convert-CommandElement {
+function Convert-LiteralishValueToString {
     param($element)
 
     if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
-        return @($element.Value)
+        return $element.Value
     }
 
     if ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
         if ($element.NestedExpressions.Count -gt 0) {
             return $null
         }
-        return @($element.Value)
+        return $element.Value
     }
 
     if ($element -is [System.Management.Automation.Language.ConstantExpressionAst]) {
-        return @($element.Value.ToString())
+        return $element.Value.ToString()
+    }
+
+    $fullName = $element.GetType().FullName
+    if (
+        $fullName -eq 'System.Management.Automation.Language.ArrayLiteralAst' -or
+        $fullName -eq 'System.Management.Automation.Language.ArrayExpressionAst'
+    ) {
+        $elements = if ($fullName -eq 'System.Management.Automation.Language.ArrayLiteralAst') {
+            $element.Elements
+        } else {
+            $pipeline = $element.SubExpression
+            if (
+                $pipeline -eq $null -or
+                $pipeline.PipelineElements.Count -ne 1 -or
+                -not ($pipeline.PipelineElements[0] -is [System.Management.Automation.Language.CommandExpressionAst])
+            ) {
+                return $null
+            }
+
+            $innerExpression = $pipeline.PipelineElements[0].Expression
+            if ($innerExpression -eq $null) {
+                return $null
+            }
+
+            @($innerExpression)
+        }
+
+        $parts = [System.Collections.Generic.List[string]]::new()
+        foreach ($child in $elements) {
+            $value = Convert-LiteralishValueToString $child
+            if ($value -eq $null) {
+                return $null
+            }
+            $parts.Add($value)
+        }
+
+        return [string]::Join(',', $parts)
+    }
+
+    return $null
+}
+
+function Convert-CommandElement {
+    param($element)
+
+    $literalValue = Convert-LiteralishValueToString $element
+    if ($literalValue -ne $null) {
+        return @($literalValue)
     }
 
     if ($element -is [System.Management.Automation.Language.CommandParameterAst]) {
@@ -59,12 +107,9 @@ function Convert-CommandElement {
             return @('-' + $element.ParameterName)
         }
 
-        if ($element.Argument -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
-            return @('-' + $element.ParameterName, $element.Argument.Value)
-        }
-
-        if ($element.Argument -is [System.Management.Automation.Language.ConstantExpressionAst]) {
-            return @('-' + $element.ParameterName, $element.Argument.Value.ToString())
+        $argumentValue = Convert-LiteralishValueToString $element.Argument
+        if ($argumentValue -ne $null) {
+            return @('-' + $element.ParameterName, $argumentValue)
         }
 
         return $null

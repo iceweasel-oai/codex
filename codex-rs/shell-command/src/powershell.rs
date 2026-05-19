@@ -154,6 +154,8 @@ fn is_powershellish_executable_available(powershell_or_pwsh_exe: &std::path::Pat
 #[cfg(test)]
 mod tests {
     use super::extract_powershell_command;
+    #[cfg(windows)]
+    use super::parse_powershell_command_into_plain_commands;
 
     #[test]
     fn extracts_basic_powershell_command() {
@@ -200,5 +202,31 @@ mod tests {
         ];
         let (_shell, script) = extract_powershell_command(&cmd).expect("extract");
         assert_eq!(script, "Get-ChildItem | Select-String foo");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parses_literal_comma_list_as_single_argument() {
+        let commands = parse_powershell_command_into_plain_commands(&[
+            "powershell.exe".to_string(),
+            "-NoProfile".to_string(),
+            "-Command".to_string(),
+            "gh issue view 18861 --repo openai/codex --json number,title,state".to_string(),
+        ])
+        .expect("parse");
+
+        assert_eq!(
+            commands,
+            vec![vec![
+                "gh".to_string(),
+                "issue".to_string(),
+                "view".to_string(),
+                "18861".to_string(),
+                "--repo".to_string(),
+                "openai/codex".to_string(),
+                "--json".to_string(),
+                "number,title,state".to_string(),
+            ]]
+        );
     }
 }
