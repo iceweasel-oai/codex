@@ -97,6 +97,40 @@ function Write-Response {
     $stdout.WriteLine(($Response | ConvertTo-Json -Compress -Depth 3))
 }
 
+function Convert-LiteralArgumentValue {
+    param($element)
+
+    if ($element -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
+        return $element.Value
+    }
+
+    if ($element -is [System.Management.Automation.Language.ExpandableStringExpressionAst]) {
+        if ($element.NestedExpressions.Count -gt 0) {
+            return $null
+        }
+        return $element.Value
+    }
+
+    if ($element -is [System.Management.Automation.Language.ConstantExpressionAst]) {
+        return $element.Value.ToString()
+    }
+
+    if ($element -is [System.Management.Automation.Language.ArrayLiteralAst]) {
+        $values = [System.Collections.ArrayList]::new()
+        foreach ($child in $element.Elements) {
+            $value = Convert-LiteralArgumentValue $child
+            if ($value -eq $null) {
+                return $null
+            }
+            $null = $values.Add($value)
+        }
+
+        return ($values -join ',')
+    }
+
+    return $null
+}
+
 function Convert-CommandElement {
     param($element)
 
@@ -122,12 +156,9 @@ function Convert-CommandElement {
             return @('-' + $element.ParameterName)
         }
 
-        if ($element.Argument -is [System.Management.Automation.Language.StringConstantExpressionAst]) {
-            return @('-' + $element.ParameterName, $element.Argument.Value)
-        }
-
-        if ($element.Argument -is [System.Management.Automation.Language.ConstantExpressionAst]) {
-            return @('-' + $element.ParameterName, $element.Argument.Value.ToString())
+        $argumentValue = Convert-LiteralArgumentValue $element.Argument
+        if ($argumentValue -ne $null) {
+            return @('-' + $element.ParameterName, $argumentValue)
         }
 
         return $null
