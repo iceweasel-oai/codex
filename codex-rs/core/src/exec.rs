@@ -837,7 +837,11 @@ async fn exec(
     after_spawn: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<RawExecToolCallOutput> {
     #[cfg(target_os = "windows")]
-    if _sandbox == SandboxType::WindowsRestrictedToken {
+    if should_use_windows_restricted_token_sandbox(
+        _sandbox,
+        _sandbox_policy,
+        _file_system_sandbox_policy,
+    ) {
         return exec_windows_sandbox(
             params,
             _sandbox_policy,
