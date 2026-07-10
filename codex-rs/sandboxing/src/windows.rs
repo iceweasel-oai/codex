@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::permissions::FileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
+use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::protocol::WritableRoot;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
@@ -134,6 +136,10 @@ pub fn resolve_windows_restricted_token_filesystem_overrides(
         sandbox_policy_cwd.as_path(),
     );
     let legacy_writable_roots = legacy_projection.get_writable_roots_with_cwd(sandbox_policy_cwd);
+    let automatic_metadata_paths = automatic_workspace_metadata_paths_without_explicit_rules(
+        &file_system_sandbox_policy,
+        sandbox_policy_cwd,
+    );
     let split_writable_roots =
         file_system_sandbox_policy.get_writable_roots_with_cwd(sandbox_policy_cwd);
     let legacy_root_paths: BTreeSet<PathBuf> = legacy_writable_roots
@@ -172,7 +178,7 @@ pub fn resolve_windows_restricted_token_filesystem_overrides(
     let mut additional_deny_write_paths = BTreeSet::new();
     for split_root in &split_writable_roots {
         let split_root_path = normalize_windows_override_path(split_root.root.as_path())?;
-        let Some(legacy_root) = legacy_writable_roots.iter().find(|candidate| {
+        let Some(compatibility_root) = legacy_writable_roots.iter().find(|candidate| {
             normalize_windows_override_path(candidate.root.as_path())
                 .is_ok_and(|candidate_path| candidate_path == split_root_path)
         }) else {
@@ -183,11 +189,14 @@ pub fn resolve_windows_restricted_token_filesystem_overrides(
         };
 
         for read_only_subpath in &split_root.read_only_subpaths {
-            if !legacy_root
+            let already_denied_by_compatibility = compatibility_root
                 .read_only_subpaths
                 .iter()
-                .any(|candidate| candidate == read_only_subpath)
-            {
+                .any(|candidate| candidate == read_only_subpath);
+            let automatic_without_explicit_rule = automatic_metadata_paths
+                .iter()
+                .any(|candidate| windows_paths_equivalent(candidate, read_only_subpath));
+            if !already_denied_by_compatibility && !automatic_without_explicit_rule {
                 additional_deny_write_paths.insert(normalize_windows_override_path(
                     read_only_subpath.as_path(),
                 )?);
@@ -254,6 +263,10 @@ pub fn resolve_windows_elevated_filesystem_overrides(
         sandbox_policy_cwd.as_path(),
     );
     let legacy_writable_roots = legacy_projection.get_writable_roots_with_cwd(sandbox_policy_cwd);
+    let automatic_metadata_paths = automatic_workspace_metadata_paths_without_explicit_rules(
+        &file_system_sandbox_policy,
+        sandbox_policy_cwd,
+    );
     let legacy_root_paths: BTreeSet<PathBuf> = legacy_writable_roots
         .iter()
         .map(|root| normalize_path(root.root.to_path_buf()))
@@ -292,7 +305,7 @@ pub fn resolve_windows_elevated_filesystem_overrides(
         let mut deny_paths = BTreeSet::new();
         for writable_root in &split_writable_roots {
             let writable_root_path = normalize_path(writable_root.root.to_path_buf());
-            let legacy_root = legacy_writable_roots.iter().find(|candidate| {
+            let compatibility_root = legacy_writable_roots.iter().find(|candidate| {
                 normalize_path(candidate.root.to_path_buf()) == writable_root_path
             });
             for read_only_subpath in &writable_root.read_only_subpaths {
@@ -300,16 +313,23 @@ pub fn resolve_windows_elevated_filesystem_overrides(
                     .as_path()
                     .strip_prefix(writable_root.root.as_path())
                     .ok();
-                let already_denied_by_legacy = legacy_root.is_some_and(|legacy_root| {
-                    legacy_root.read_only_subpaths.iter().any(|candidate| {
-                        candidate
-                            .as_path()
-                            .strip_prefix(legacy_root.root.as_path())
-                            .ok()
-                            == read_only_subpath_suffix
-                    })
-                });
-                if !already_denied_by_legacy {
+                let already_denied_by_compatibility =
+                    compatibility_root.is_some_and(|compatibility_root| {
+                        compatibility_root
+                            .read_only_subpaths
+                            .iter()
+                            .any(|candidate| {
+                                candidate
+                                    .as_path()
+                                    .strip_prefix(compatibility_root.root.as_path())
+                                    .ok()
+                                    == read_only_subpath_suffix
+                            })
+                    });
+                let automatic_without_explicit_rule = automatic_metadata_paths
+                    .iter()
+                    .any(|path| windows_paths_equivalent(path, read_only_subpath));
+                if !already_denied_by_compatibility && !automatic_without_explicit_rule {
                     deny_paths.insert(normalize_path(read_only_subpath.to_path_buf()));
                 }
             }
@@ -338,6 +358,67 @@ pub fn resolve_windows_elevated_filesystem_overrides(
         additional_deny_read_paths,
         additional_deny_write_paths,
     }))
+}
+
+fn automatic_workspace_metadata_paths_without_explicit_rules(
+    file_system_sandbox_policy: &FileSystemSandboxPolicy,
+    cwd: &AbsolutePathBuf,
+) -> Vec<AbsolutePathBuf> {
+    let Some(automatic_read_only_paths) = file_system_sandbox_policy
+        .automatic_read_only_paths
+        .as_ref()
+    else {
+        // Unknown provenance must remain enforceable: only paths positively
+        // identified as automatic may be omitted from runtime ACL setup.
+        return Vec::new();
+    };
+
+    automatic_read_only_paths
+        .iter()
+        .filter_map(|path| file_system_path(path, cwd))
+        .filter(|path| !path.as_path().exists())
+        .filter(|automatic_path| {
+            file_system_sandbox_policy
+                .entries
+                .iter()
+                .filter_map(|entry| explicit_entry_path(entry, cwd))
+                .filter(|path| windows_paths_equivalent(path, automatic_path))
+                .count()
+                <= 1
+        })
+        .collect()
+}
+
+fn explicit_entry_path(
+    entry: &codex_protocol::permissions::FileSystemSandboxEntry,
+    cwd: &AbsolutePathBuf,
+) -> Option<AbsolutePathBuf> {
+    file_system_path(&entry.path, cwd)
+}
+
+fn file_system_path(path: &FileSystemPath, cwd: &AbsolutePathBuf) -> Option<AbsolutePathBuf> {
+    match path {
+        FileSystemPath::Path { path } => Some(path.clone()),
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::ProjectRoots { subpath },
+        } => Some(match subpath {
+            Some(subpath) => AbsolutePathBuf::resolve_path_against_base(subpath, cwd.as_path()),
+            None => cwd.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn windows_paths_equivalent(left: &AbsolutePathBuf, right: &AbsolutePathBuf) -> bool {
+    match (
+        normalize_windows_override_path(left.as_path()),
+        normalize_windows_override_path(right.as_path()),
+    ) {
+        (Ok(left), Ok(right)) => left
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy()),
+        _ => left == right,
+    }
 }
 
 fn normalize_windows_override_path(path: &Path) -> std::result::Result<PathBuf, String> {

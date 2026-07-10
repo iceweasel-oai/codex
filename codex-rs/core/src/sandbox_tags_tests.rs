@@ -100,6 +100,7 @@ fn root_write_managed_profile_with_enabled_network_is_untagged() {
                 access: FileSystemAccessMode::Write,
             }],
             glob_scan_max_depth: None,
+            automatic_read_only_paths: Some(Vec::new()),
         },
         network: NetworkSandboxPolicy::Enabled,
     };
@@ -149,6 +150,7 @@ fn profile_policy_tag_reports_closest_legacy_mode() {
                 },
                 access: FileSystemAccessMode::Write,
             }],
+            automatic_read_only_paths: Some(Vec::new()),
         },
         NetworkSandboxPolicy::Restricted,
     );

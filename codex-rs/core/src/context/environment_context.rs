@@ -184,6 +184,7 @@ impl From<ManagedFileSystemPermissions> for ManagedFileSystemContext {
             ManagedFileSystemPermissions::Restricted {
                 mut entries,
                 glob_scan_max_depth,
+                ..
             } => {
                 dedupe_file_system_entries(&mut entries);
                 Self::Restricted {

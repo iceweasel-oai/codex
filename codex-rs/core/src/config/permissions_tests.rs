@@ -330,6 +330,35 @@ allow_local_binding = true
 }
 
 #[test]
+fn workspace_profile_provenance_excludes_explicit_metadata_overrides() -> std::io::Result<()> {
+    let permissions = toml::from_str::<PermissionsToml>(
+        r#"
+[custom]
+extends = ":workspace"
+
+[custom.filesystem.":workspace_roots"]
+".git" = "read"
+"#,
+    )
+    .expect("parse permissions");
+    let (file_system_policy, _) =
+        compile_permission_profile(&permissions, "custom", &mut Vec::new())?;
+
+    assert_eq!(
+        file_system_policy.automatic_read_only_paths,
+        Some(vec![
+            FileSystemPath::Special {
+                value: FileSystemSpecialPath::project_roots(Some(".agents".into())),
+            },
+            FileSystemPath::Special {
+                value: FileSystemSpecialPath::project_roots(Some(".codex".into())),
+            },
+        ])
+    );
+    Ok(())
+}
+
+#[test]
 fn permissions_profiles_reject_undefined_extends_parent() {
     let permissions = toml::from_str::<PermissionsToml>(
         r#"

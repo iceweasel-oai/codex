@@ -494,12 +494,14 @@ impl<'a> SandboxAttempt<'a> {
         );
         if self.sandbox_requested {
             exec_request.exec_server_sandbox = Some(FileSystemSandboxContext {
-                permissions: exec_server_permissions.into(),
-                cwd: Some(exec_request.windows_sandbox_policy_cwd.clone()),
                 workspace_roots: Vec::new(),
                 windows_sandbox_level: self.windows_sandbox_level,
                 windows_sandbox_private_desktop: self.windows_sandbox_private_desktop,
                 use_legacy_landlock: self.use_legacy_landlock,
+                ..FileSystemSandboxContext::from_permission_profile_with_cwd(
+                    exec_server_permissions,
+                    exec_request.windows_sandbox_policy_cwd.clone(),
+                )
             });
             exec_request.exec_server_enforce_managed_network = self.enforce_managed_network;
         }

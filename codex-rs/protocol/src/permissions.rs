@@ -222,6 +222,13 @@ pub struct FileSystemSandboxPolicy {
     pub glob_scan_max_depth: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<FileSystemSandboxEntry>,
+    /// Read-only paths synthesized by the runtime rather than requested
+    /// explicitly. This provenance is carried separately so backends can avoid
+    /// materializing a missing path solely to enforce an automatic default.
+    #[serde(skip)]
+    #[schemars(skip)]
+    #[ts(skip)]
+    pub automatic_read_only_paths: Option<Vec<FileSystemPath>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,6 +412,15 @@ pub fn project_roots_glob_pattern(subpath: &Path) -> String {
     format!("{PROJECT_ROOTS_GLOB_PATTERN_PREFIX}{}", subpath.display())
 }
 
+pub fn automatic_workspace_metadata_paths() -> Vec<FileSystemPath> {
+    PROTECTED_METADATA_PATH_NAMES
+        .iter()
+        .map(|subpath| FileSystemPath::Special {
+            value: FileSystemSpecialPath::project_roots(Some((*subpath).into())),
+        })
+        .collect()
+}
+
 fn read_only_file_system_entries() -> Vec<FileSystemSandboxEntry> {
     vec![FileSystemSandboxEntry {
         path: FileSystemPath::Special {
@@ -430,6 +446,7 @@ impl FileSystemSandboxPolicy {
             kind: FileSystemSandboxKind::Unrestricted,
             glob_scan_max_depth: None,
             entries: Vec::new(),
+            automatic_read_only_paths: Some(Vec::new()),
         }
     }
 
@@ -438,6 +455,7 @@ impl FileSystemSandboxPolicy {
             kind: FileSystemSandboxKind::ExternalSandbox,
             glob_scan_max_depth: None,
             entries: Vec::new(),
+            automatic_read_only_paths: Some(Vec::new()),
         }
     }
 
@@ -446,6 +464,7 @@ impl FileSystemSandboxPolicy {
             kind: FileSystemSandboxKind::Restricted,
             glob_scan_max_depth: None,
             entries,
+            automatic_read_only_paths: Some(Vec::new()),
         }
     }
 
@@ -623,7 +642,9 @@ impl FileSystemSandboxPolicy {
             }
         }
 
-        FileSystemSandboxPolicy::restricted(entries)
+        let mut policy = FileSystemSandboxPolicy::restricted(entries);
+        policy.automatic_read_only_paths = Some(automatic_workspace_metadata_paths());
+        policy
     }
 
     /// Converts a legacy sandbox policy into an equivalent filesystem policy
@@ -761,6 +782,19 @@ impl FileSystemSandboxPolicy {
     /// update without rebinding its project-root authority to the new cwd.
     pub fn materialize_project_roots_with_cwd(mut self, cwd: &Path) -> Self {
         let cwd = AbsolutePathBuf::from_absolute_path(cwd).ok();
+        if let Some(automatic_read_only_paths) = &mut self.automatic_read_only_paths {
+            for path in automatic_read_only_paths {
+                if matches!(
+                    path,
+                    FileSystemPath::Special {
+                        value: FileSystemSpecialPath::ProjectRoots { .. }
+                    }
+                ) && let Some(resolved) = resolve_file_system_path(path, cwd.as_ref())
+                {
+                    *path = FileSystemPath::Path { path: resolved };
+                }
+            }
+        }
         for entry in &mut self.entries {
             match &entry.path {
                 FileSystemPath::Special {
@@ -792,6 +826,28 @@ impl FileSystemSandboxPolicy {
         mut self,
         workspace_roots: &[AbsolutePathBuf],
     ) -> Self {
+        self.automatic_read_only_paths = self.automatic_read_only_paths.map(|paths| {
+            paths
+                .into_iter()
+                .flat_map(|path| match path {
+                    FileSystemPath::Special {
+                        value: FileSystemSpecialPath::ProjectRoots { subpath },
+                    } => workspace_roots
+                        .iter()
+                        .map(|root| FileSystemPath::Path {
+                            path: match subpath.as_ref() {
+                                Some(subpath) => AbsolutePathBuf::resolve_path_against_base(
+                                    subpath,
+                                    root.as_path(),
+                                ),
+                                None => root.clone(),
+                            },
+                        })
+                        .collect::<Vec<_>>(),
+                    path => vec![path],
+                })
+                .collect()
+        });
         let mut entries = Vec::with_capacity(self.entries.len());
         for entry in self.entries {
             match entry.path {
@@ -856,6 +912,16 @@ impl FileSystemSandboxPolicy {
         for entry in materialized.entries {
             if !self.entries.contains(&entry) {
                 self.entries.push(entry);
+            }
+        }
+        if let (Some(paths), Some(materialized_paths)) = (
+            &mut self.automatic_read_only_paths,
+            materialized.automatic_read_only_paths,
+        ) {
+            for path in materialized_paths {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
             }
         }
         self
@@ -2000,41 +2066,40 @@ mod tests {
             exclude_slash_tmp: true,
         };
 
-        assert_eq!(
-            FileSystemSandboxPolicy::from(&policy),
-            FileSystemSandboxPolicy::restricted(vec![
-                FileSystemSandboxEntry {
-                    path: FileSystemPath::Special {
-                        value: FileSystemSpecialPath::Root,
-                    },
-                    access: FileSystemAccessMode::Read,
+        let mut expected = FileSystemSandboxPolicy::restricted(vec![
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Special {
+                    value: FileSystemSpecialPath::Root,
                 },
-                FileSystemSandboxEntry {
-                    path: FileSystemPath::Special {
-                        value: FileSystemSpecialPath::project_roots(/*subpath*/ None),
-                    },
-                    access: FileSystemAccessMode::Write,
+                access: FileSystemAccessMode::Read,
+            },
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Special {
+                    value: FileSystemSpecialPath::project_roots(/*subpath*/ None),
                 },
-                FileSystemSandboxEntry {
-                    path: FileSystemPath::Special {
-                        value: FileSystemSpecialPath::project_roots(Some(".git".into())),
-                    },
-                    access: FileSystemAccessMode::Read,
+                access: FileSystemAccessMode::Write,
+            },
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Special {
+                    value: FileSystemSpecialPath::project_roots(Some(".git".into())),
                 },
-                FileSystemSandboxEntry {
-                    path: FileSystemPath::Special {
-                        value: FileSystemSpecialPath::project_roots(Some(".agents".into())),
-                    },
-                    access: FileSystemAccessMode::Read,
+                access: FileSystemAccessMode::Read,
+            },
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Special {
+                    value: FileSystemSpecialPath::project_roots(Some(".agents".into())),
                 },
-                FileSystemSandboxEntry {
-                    path: FileSystemPath::Special {
-                        value: FileSystemSpecialPath::project_roots(Some(".codex".into())),
-                    },
-                    access: FileSystemAccessMode::Read,
+                access: FileSystemAccessMode::Read,
+            },
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Special {
+                    value: FileSystemSpecialPath::project_roots(Some(".codex".into())),
                 },
-            ])
-        );
+                access: FileSystemAccessMode::Read,
+            },
+        ]);
+        expected.automatic_read_only_paths = Some(automatic_workspace_metadata_paths());
+        assert_eq!(FileSystemSandboxPolicy::from(&policy), expected);
     }
 
     #[test]
@@ -2193,10 +2258,9 @@ mod tests {
             }),
         );
 
-        assert_eq!(
-            file_system_policy,
-            FileSystemSandboxPolicy::restricted(expected_entries)
-        );
+        let mut expected_policy = FileSystemSandboxPolicy::restricted(expected_entries);
+        expected_policy.automatic_read_only_paths = Some(automatic_workspace_metadata_paths());
+        assert_eq!(file_system_policy, expected_policy);
         assert_eq!(
             forbidden_agent_metadata_write(
                 Path::new(".git/config"),
@@ -2987,6 +3051,17 @@ mod tests {
                     access: FileSystemAccessMode::Deny,
                 },
             ])
+        );
+
+        let preserved = FileSystemSandboxPolicy::workspace_write(&[], true, true)
+            .with_materialized_project_roots_for_workspace_roots(&[first, second.clone()]);
+        assert!(
+            preserved
+                .automatic_read_only_paths
+                .expect("automatic metadata paths")
+                .contains(&FileSystemPath::Path {
+                    path: second.join(".git")
+                })
         );
     }
 

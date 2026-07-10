@@ -3086,6 +3086,12 @@ pub struct TurnContextItem {
     pub sandbox_policy: SandboxPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_profile: Option<PermissionProfile>,
+    /// Rollout-only provenance for automatic read-only filesystem paths.
+    /// Ordinary permission-profile protocol inputs intentionally cannot set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    #[ts(skip)]
+    pub automatic_read_only_paths: Option<Vec<FileSystemPath>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<TurnContextNetworkItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3115,7 +3121,7 @@ pub struct TurnContextItem {
 
 impl TurnContextItem {
     pub fn permission_profile(&self) -> PermissionProfile {
-        self.permission_profile.clone().unwrap_or_else(|| {
+        let permission_profile = self.permission_profile.clone().unwrap_or_else(|| {
             let file_system_sandbox_policy =
                 self.file_system_sandbox_policy.clone().unwrap_or_else(|| {
                     FileSystemSandboxPolicy::from_legacy_sandbox_policy_for_cwd(
@@ -3128,7 +3134,11 @@ impl TurnContextItem {
                 &file_system_sandbox_policy,
                 NetworkSandboxPolicy::from(&self.sandbox_policy),
             )
-        })
+        });
+        match &self.automatic_read_only_paths {
+            Some(paths) => permission_profile.with_automatic_read_only_paths(Some(paths.clone())),
+            None => permission_profile,
+        }
     }
 }
 
@@ -5483,6 +5493,7 @@ mod tests {
             approval_policy: AskForApproval::Never,
             sandbox_policy: SandboxPolicy::DangerFullAccess,
             permission_profile: None,
+            automatic_read_only_paths: None,
             network: Some(TurnContextNetworkItem {
                 allowed_domains: vec!["api.example.com".to_string()],
                 denied_domains: vec!["blocked.example.com".to_string()],
@@ -5528,6 +5539,56 @@ mod tests {
             })
         );
         assert_eq!(value["summary"], json!("auto"));
+        Ok(())
+    }
+
+    #[test]
+    fn turn_context_item_restores_rollout_only_automatic_path_provenance() -> Result<()> {
+        let cwd = test_path_buf("/tmp/workspace").abs();
+        let permission_profile = PermissionProfile::workspace_write()
+            .materialize_project_roots_with_workspace_roots(std::slice::from_ref(&cwd));
+        let automatic_read_only_paths = permission_profile
+            .file_system_sandbox_policy()
+            .automatic_read_only_paths
+            .expect("workspace profile provenance");
+        let serialized_profile = serde_json::to_value(&permission_profile)?;
+        assert!(
+            serialized_profile["file_system"]
+                .get("automatic_read_only_paths")
+                .is_none(),
+            "ordinary permission-profile JSON must not expose internal provenance"
+        );
+
+        let mut value = json!({
+            "cwd": cwd,
+            "approval_policy": "never",
+            "sandbox_policy": { "type": "workspace-write" },
+            "permission_profile": serialized_profile,
+            "automatic_read_only_paths": automatic_read_only_paths,
+            "model": "gpt-5",
+            "summary": "auto",
+        });
+        let current: TurnContextItem = serde_json::from_value(value.clone())?;
+        assert_eq!(
+            current
+                .permission_profile()
+                .file_system_sandbox_policy()
+                .automatic_read_only_paths,
+            Some(automatic_read_only_paths.clone())
+        );
+
+        value
+            .as_object_mut()
+            .expect("turn context object")
+            .remove("automatic_read_only_paths");
+        let legacy: TurnContextItem = serde_json::from_value(value)?;
+        assert_eq!(
+            legacy
+                .permission_profile()
+                .file_system_sandbox_policy()
+                .automatic_read_only_paths,
+            Some(Vec::new())
+        );
         Ok(())
     }
 

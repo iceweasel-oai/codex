@@ -331,8 +331,6 @@ impl TurnContext {
             network_sandbox_policy,
         );
         FileSystemSandboxContext {
-            permissions: permissions.into(),
-            cwd: Some(cwd.clone()),
             workspace_roots: self
                 .config
                 .effective_workspace_roots()
@@ -345,6 +343,7 @@ impl TurnContext {
                 .permissions
                 .windows_sandbox_private_desktop,
             use_legacy_landlock: self.config.features.use_legacy_landlock(),
+            ..FileSystemSandboxContext::from_permission_profile_with_cwd(permissions, cwd.clone())
         }
     }
 
@@ -377,6 +376,7 @@ impl TurnContext {
             approval_policy: self.approval_policy.value(),
             sandbox_policy: self.sandbox_policy(),
             permission_profile: Some(self.permission_profile()),
+            automatic_read_only_paths: self.file_system_sandbox_policy().automatic_read_only_paths,
             network: self.turn_context_network_item(),
             file_system_sandbox_policy: self.non_legacy_file_system_sandbox_policy(),
             model: self.model_info.slug.clone(),

@@ -256,12 +256,14 @@ fn exec_server_env_keeps_command_native_and_carries_sandbox_context() {
     assert_eq!(
         request.exec_server_sandbox,
         Some(codex_exec_server::FileSystemSandboxContext {
-            permissions: exec_server_permissions.into(),
-            cwd: Some(cwd_uri),
             workspace_roots: Vec::new(),
             windows_sandbox_level: codex_protocol::config_types::WindowsSandboxLevel::Disabled,
             windows_sandbox_private_desktop: false,
             use_legacy_landlock: false,
+            ..codex_exec_server::FileSystemSandboxContext::from_permission_profile_with_cwd(
+                exec_server_permissions,
+                cwd_uri,
+            )
         })
     );
     assert!(request.exec_server_enforce_managed_network);

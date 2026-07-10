@@ -35,6 +35,8 @@ use codex_protocol::permissions::FileSystemSandboxEntry;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::permissions::NetworkSandboxPolicy;
+use codex_protocol::permissions::PROTECTED_METADATA_PATH_NAMES;
+use codex_protocol::permissions::automatic_workspace_metadata_paths;
 use codex_protocol::permissions::project_roots_glob_pattern;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
@@ -401,9 +403,67 @@ pub(crate) fn compile_permission_profile(
     if let Some(glob_scan_max_depth) = glob_scan_max_depth {
         file_system_sandbox_policy.glob_scan_max_depth = Some(glob_scan_max_depth);
     }
+    file_system_sandbox_policy.automatic_read_only_paths = Some(
+        automatic_workspace_metadata_paths_for_profile(permissions, profile_name),
+    );
     let network_sandbox_policy =
         compile_network_sandbox_policy(profile.network.as_ref(), base_network_sandbox_policy);
     Ok((file_system_sandbox_policy, network_sandbox_policy))
+}
+
+fn automatic_workspace_metadata_paths_for_profile(
+    permissions: &PermissionsToml,
+    profile_name: &str,
+) -> Vec<FileSystemPath> {
+    let mut explicitly_overridden = BTreeMap::new();
+    let mut current = profile_name;
+    loop {
+        if current == BUILT_IN_WORKSPACE_PROFILE {
+            return automatic_workspace_metadata_paths()
+                .into_iter()
+                .filter(|path| match path {
+                    FileSystemPath::Special {
+                        value:
+                            FileSystemSpecialPath::ProjectRoots {
+                                subpath: Some(subpath),
+                            },
+                    } => subpath
+                        .to_str()
+                        .is_some_and(|name| !explicitly_overridden.contains_key(name)),
+                    _ => false,
+                })
+                .collect();
+        }
+
+        let Some(profile) = permissions.entries.get(current) else {
+            return Vec::new();
+        };
+        if let Some(workspace_entries) = profile
+            .filesystem
+            .as_ref()
+            .and_then(|filesystem| filesystem.entries.get(":workspace_roots"))
+        {
+            match workspace_entries {
+                FilesystemPermissionToml::Access(_) => {
+                    for name in PROTECTED_METADATA_PATH_NAMES {
+                        explicitly_overridden.insert(*name, ());
+                    }
+                }
+                FilesystemPermissionToml::Scoped(entries) => {
+                    for name in PROTECTED_METADATA_PATH_NAMES {
+                        if entries.contains_key(*name) {
+                            explicitly_overridden.insert(*name, ());
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(parent) = profile.extends.as_deref() else {
+            return Vec::new();
+        };
+        current = parent;
+    }
 }
 
 pub(crate) fn compile_permission_profile_selection(

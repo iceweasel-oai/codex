@@ -312,9 +312,17 @@ pub enum ManagedFileSystemPermissions<PathType = AbsolutePathBuf> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         glob_scan_max_depth: Option<NonZeroUsize>,
+        #[serde(skip, default = "known_no_automatic_read_only_paths")]
+        #[schemars(skip)]
+        #[ts(skip)]
+        automatic_read_only_paths: Option<Vec<FileSystemPath<PathType>>>,
     },
     /// Apply a managed sandbox that allows all filesystem access.
     Unrestricted,
+}
+
+fn known_no_automatic_read_only_paths<PathType>() -> Option<Vec<FileSystemPath<PathType>>> {
+    Some(Vec::new())
 }
 
 impl From<ManagedFileSystemPermissions<AbsolutePathBuf>> for ManagedFileSystemPermissions<PathUri> {
@@ -323,12 +331,19 @@ impl From<ManagedFileSystemPermissions<AbsolutePathBuf>> for ManagedFileSystemPe
             ManagedFileSystemPermissions::Restricted {
                 entries,
                 glob_scan_max_depth,
+                automatic_read_only_paths,
             } => ManagedFileSystemPermissions::Restricted {
                 entries: entries
                     .into_iter()
                     .map(FileSystemSandboxEntry::<PathUri>::from)
                     .collect(),
                 glob_scan_max_depth,
+                automatic_read_only_paths: automatic_read_only_paths.map(|paths| {
+                    paths
+                        .into_iter()
+                        .map(FileSystemPath::<PathUri>::from)
+                        .collect()
+                }),
             },
             ManagedFileSystemPermissions::Unrestricted => {
                 ManagedFileSystemPermissions::Unrestricted
@@ -347,12 +362,21 @@ impl TryFrom<ManagedFileSystemPermissions<PathUri>>
             ManagedFileSystemPermissions::Restricted {
                 entries,
                 glob_scan_max_depth,
+                automatic_read_only_paths,
             } => ManagedFileSystemPermissions::Restricted {
                 entries: entries
                     .into_iter()
                     .map(FileSystemSandboxEntry::<AbsolutePathBuf>::try_from)
                     .collect::<io::Result<_>>()?,
                 glob_scan_max_depth,
+                automatic_read_only_paths: automatic_read_only_paths
+                    .map(|paths| {
+                        paths
+                            .into_iter()
+                            .map(FileSystemPath::<AbsolutePathBuf>::try_from)
+                            .collect::<io::Result<_>>()
+                    })
+                    .transpose()?,
             },
             ManagedFileSystemPermissions::Unrestricted => {
                 ManagedFileSystemPermissions::Unrestricted
@@ -369,6 +393,9 @@ impl ManagedFileSystemPermissions {
                 glob_scan_max_depth: file_system_sandbox_policy
                     .glob_scan_max_depth
                     .and_then(NonZeroUsize::new),
+                automatic_read_only_paths: file_system_sandbox_policy
+                    .automatic_read_only_paths
+                    .clone(),
             },
             FileSystemSandboxKind::Unrestricted => Self::Unrestricted,
             FileSystemSandboxKind::ExternalSandbox => unreachable!(
@@ -382,10 +409,12 @@ impl ManagedFileSystemPermissions {
             Self::Restricted {
                 entries,
                 glob_scan_max_depth,
+                automatic_read_only_paths,
             } => FileSystemSandboxPolicy {
                 kind: FileSystemSandboxKind::Restricted,
                 glob_scan_max_depth: glob_scan_max_depth.map(usize::from),
                 entries: entries.clone(),
+                automatic_read_only_paths: automatic_read_only_paths.clone(),
             },
             Self::Unrestricted => FileSystemSandboxPolicy::unrestricted(),
         }
@@ -494,6 +523,7 @@ impl<PathType> Default for PermissionProfile<PathType> {
             file_system: ManagedFileSystemPermissions::Restricted {
                 entries: Vec::new(),
                 glob_scan_max_depth: None,
+                automatic_read_only_paths: Some(Vec::new()),
             },
             network: NetworkSandboxPolicy::Restricted,
         }
@@ -501,6 +531,24 @@ impl<PathType> Default for PermissionProfile<PathType> {
 }
 
 impl PermissionProfile {
+    pub fn with_automatic_read_only_paths(
+        mut self,
+        automatic_read_only_paths: Option<Vec<FileSystemPath>>,
+    ) -> Self {
+        if let Self::Managed {
+            file_system:
+                ManagedFileSystemPermissions::Restricted {
+                    automatic_read_only_paths: paths,
+                    ..
+                },
+            ..
+        } = &mut self
+        {
+            *paths = automatic_read_only_paths;
+        }
+        self
+    }
+
     /// Managed read-only filesystem access with restricted network access.
     pub fn read_only() -> Self {
         let file_system = FileSystemSandboxPolicy::read_only();
@@ -720,10 +768,12 @@ impl<PathType> From<LegacyPermissionProfile<PathType>> for PermissionProfile<Pat
             || ManagedFileSystemPermissions::Restricted {
                 entries: Vec::new(),
                 glob_scan_max_depth: None,
+                automatic_read_only_paths: None,
             },
             |permissions| ManagedFileSystemPermissions::Restricted {
                 entries: permissions.entries,
                 glob_scan_max_depth: permissions.glob_scan_max_depth,
+                automatic_read_only_paths: None,
             },
         );
         let network_sandbox_policy = if value
@@ -2460,6 +2510,7 @@ mod tests {
                         access: FileSystemAccessMode::Write,
                     }],
                     glob_scan_max_depth: NonZeroUsize::new(2),
+                    automatic_read_only_paths: None,
                 },
                 network: NetworkSandboxPolicy::Enabled,
             }

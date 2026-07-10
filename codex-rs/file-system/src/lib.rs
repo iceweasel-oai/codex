@@ -61,6 +61,8 @@ pub struct ReadDirectoryEntry {
 pub struct FileSystemSandboxContext {
     pub permissions: PermissionProfile<PathUri>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_read_only_paths: Option<Vec<FileSystemPath<PathUri>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathUri>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_roots: Vec<PathUri>,
@@ -108,8 +110,13 @@ impl FileSystemSandboxContext {
         permissions: PermissionProfile<AbsolutePathBuf>,
         cwd: Option<PathUri>,
     ) -> Self {
+        let automatic_read_only_paths = permissions
+            .file_system_sandbox_policy()
+            .automatic_read_only_paths
+            .map(|paths| paths.into_iter().map(FileSystemPath::from).collect());
         Self {
             permissions: permissions.into(),
+            automatic_read_only_paths,
             cwd,
             workspace_roots: Vec::new(),
             windows_sandbox_level: WindowsSandboxLevel::Disabled,

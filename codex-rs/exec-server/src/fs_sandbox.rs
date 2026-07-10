@@ -67,10 +67,7 @@ impl FileSystemSandboxRunner {
         request: FsHelperRequest,
     ) -> Result<FsHelperPayload, JSONRPCErrorError> {
         let cwd = sandbox_cwd(sandbox)?;
-        let native_permissions: PermissionProfile =
-            sandbox.permissions.clone().try_into().map_err(|err| {
-                invalid_request(format!("invalid sandbox permission path URI: {err}"))
-            })?;
+        let native_permissions = native_sandbox_permissions(sandbox)?;
         let mut file_system_policy = native_permissions.file_system_sandbox_policy();
         let helper_read_roots = if sandbox.use_legacy_landlock {
             Vec::new()
@@ -147,6 +144,27 @@ impl FileSystemSandboxRunner {
             })
             .map_err(|err| invalid_request(format!("failed to prepare fs sandbox: {err}")))
     }
+}
+
+fn native_sandbox_permissions(
+    sandbox: &FileSystemSandboxContext,
+) -> Result<PermissionProfile, JSONRPCErrorError> {
+    let permissions: PermissionProfile =
+        sandbox.permissions.clone().try_into().map_err(|err| {
+            invalid_request(format!("invalid sandbox permission path URI: {err}"))
+        })?;
+    let automatic_read_only_paths = sandbox
+        .automatic_read_only_paths
+        .clone()
+        .map(|paths| {
+            paths
+                .into_iter()
+                .map(FileSystemPath::<AbsolutePathBuf>::try_from)
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .transpose()
+        .map_err(|err| invalid_request(format!("invalid automatic sandbox path URI: {err}")))?;
+    Ok(permissions.with_automatic_read_only_paths(automatic_read_only_paths))
 }
 
 fn sandbox_cwd(sandbox: &FileSystemSandboxContext) -> Result<SandboxCwd, JSONRPCErrorError> {
@@ -229,10 +247,19 @@ fn add_helper_runtime_permissions(
 }
 
 fn normalize_file_system_policy_root_aliases(file_system_policy: &mut FileSystemSandboxPolicy) {
-    for entry in &mut file_system_policy.entries {
-        if let FileSystemPath::Path { path } = &mut entry.path {
-            *path = normalize_top_level_alias(path.clone());
+    if let Some(automatic_read_only_paths) = &mut file_system_policy.automatic_read_only_paths {
+        for path in automatic_read_only_paths {
+            normalize_file_system_path_root_alias(path);
         }
+    }
+    for entry in &mut file_system_policy.entries {
+        normalize_file_system_path_root_alias(&mut entry.path);
+    }
+}
+
+fn normalize_file_system_path_root_alias(path: &mut FileSystemPath) {
+    if let FileSystemPath::Path { path } = path {
+        *path = normalize_top_level_alias(path.clone());
     }
 }
 
@@ -389,6 +416,8 @@ mod tests {
     use super::helper_env_from_vars;
     use super::helper_env_key_is_allowed;
     use super::helper_read_roots;
+    use super::native_sandbox_permissions;
+    use super::normalize_file_system_policy_root_aliases;
     use super::sandbox_cwd;
 
     #[test]
@@ -673,6 +702,75 @@ mod tests {
 
         assert!(policy.can_read_path_with_cwd(codex_parent.as_path(), cwd.as_path()));
         assert!(policy.can_read_path_with_cwd(alias_parent.as_path(), cwd.as_path()));
+    }
+
+    #[test]
+    fn root_alias_normalization_keeps_automatic_paths_aligned_with_entries() {
+        let root = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(root.path().join("nested")).expect("create nested directory");
+        let aliased = AbsolutePathBuf::from_absolute_path(
+            root.path()
+                .join("nested")
+                .join("..")
+                .join("missing")
+                .join(".git"),
+        )
+        .expect("absolute aliased path");
+        let expected = super::normalize_top_level_alias(
+            AbsolutePathBuf::from_absolute_path(root.path().join("missing").join(".git"))
+                .expect("absolute normalized path"),
+        );
+        let mut policy = restricted_policy(vec![path_entry(
+            aliased.clone(),
+            FileSystemAccessMode::Read,
+        )]);
+        policy.automatic_read_only_paths = Some(vec![FileSystemPath::Path { path: aliased }]);
+
+        normalize_file_system_policy_root_aliases(&mut policy);
+
+        assert_eq!(
+            policy.entries[0].path,
+            FileSystemPath::Path {
+                path: expected.clone()
+            }
+        );
+        assert_eq!(
+            policy.automatic_read_only_paths,
+            Some(vec![FileSystemPath::Path { path: expected }])
+        );
+    }
+
+    #[test]
+    fn sandbox_context_roundtrip_restores_automatic_path_provenance() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let root = AbsolutePathBuf::from_absolute_path(root.path()).expect("absolute root");
+        let permissions = PermissionProfile::workspace_write()
+            .materialize_project_roots_with_workspace_roots(std::slice::from_ref(&root));
+        let expected = permissions
+            .file_system_sandbox_policy()
+            .automatic_read_only_paths
+            .expect("workspace provenance");
+        let context = codex_file_system::FileSystemSandboxContext::from_permission_profile_with_cwd(
+            permissions,
+            PathUri::from_abs_path(&root),
+        );
+
+        let serialized = serde_json::to_value(&context).expect("serialize sandbox context");
+        assert!(serialized["automaticReadOnlyPaths"].is_array());
+        assert!(
+            serialized["permissions"]["file_system"]
+                .get("automatic_read_only_paths")
+                .is_none()
+        );
+        let roundtripped = serde_json::from_value(serialized).expect("deserialize sandbox context");
+        let restored = native_sandbox_permissions(&roundtripped).expect("native permissions");
+
+        assert_eq!(
+            restored
+                .file_system_sandbox_policy()
+                .automatic_read_only_paths,
+            Some(expected)
+        );
     }
 
     fn restricted_policy(entries: Vec<FileSystemSandboxEntry>) -> FileSystemSandboxPolicy {

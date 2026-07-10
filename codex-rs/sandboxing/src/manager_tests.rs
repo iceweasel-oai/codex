@@ -456,6 +456,97 @@ fn transform_for_direct_spawn_windows_preserves_only_wrapper_setup_identity() {
 
 #[cfg(target_os = "windows")]
 #[test]
+fn transform_for_direct_spawn_windows_skips_missing_automatic_metadata_carveouts() {
+    let codex_home = tempfile::TempDir::new().expect("codex home");
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let secondary_workspace = tempfile::TempDir::new().expect("secondary workspace");
+    let cwd = AbsolutePathBuf::from_absolute_path(
+        dunce::canonicalize(workspace.path()).expect("canonical workspace"),
+    )
+    .expect("absolute cwd");
+    let secondary_workspace_root = AbsolutePathBuf::from_absolute_path(
+        dunce::canonicalize(secondary_workspace.path()).expect("canonical secondary workspace"),
+    )
+    .expect("absolute secondary workspace");
+    let workspace_roots = vec![cwd.clone(), secondary_workspace_root.clone()];
+    let configured_helper = cwd.join("configured-codex-helper.exe");
+    std::fs::write(configured_helper.as_path(), b"helper").expect("write configured helper");
+    let cwd_uri = PathUri::from_abs_path(&cwd);
+    let mut file_system_policy = PermissionProfile::workspace_write_with(
+        &[],
+        NetworkSandboxPolicy::Restricted,
+        /*exclude_tmpdir_env_var*/ true,
+        /*exclude_slash_tmp*/ true,
+    )
+    .materialize_project_roots_with_workspace_roots(&workspace_roots)
+    .file_system_sandbox_policy();
+    let explicit_carveout = cwd.join(".git");
+    file_system_policy.entries.push(FileSystemSandboxEntry {
+        path: FileSystemPath::Path {
+            path: explicit_carveout.clone(),
+        },
+        access: FileSystemAccessMode::Read,
+    });
+    let permissions = PermissionProfile::from_runtime_permissions(
+        &file_system_policy,
+        NetworkSandboxPolicy::Restricted,
+    );
+    let manager = SandboxManager::new();
+    let transform = |permissions: &PermissionProfile, windows_sandbox_level| {
+        manager
+            .transform_for_direct_spawn_with_codex_home(
+                SandboxDirectSpawnTransformRequest {
+                    workspace_roots: &workspace_roots,
+                    transform: SandboxTransformRequest {
+                        command: SandboxCommand {
+                            program: configured_helper.as_os_str().to_owned(),
+                            args: vec!["--codex-run-as-fs-helper".to_string()],
+                            cwd: cwd_uri.clone(),
+                            env: HashMap::new(),
+                            additional_permissions: None,
+                        },
+                        permissions,
+                        sandbox: SandboxType::WindowsRestrictedToken,
+                        enforce_managed_network: false,
+                        environment_id: None,
+                        network: None,
+                        sandbox_policy_cwd: &cwd_uri,
+                        codex_linux_sandbox_exe: None,
+                        use_legacy_landlock: false,
+                        windows_sandbox_level,
+                        windows_sandbox_private_desktop: false,
+                    },
+                },
+                codex_home.path(),
+            )
+            .expect("transform for direct spawn")
+    };
+
+    for windows_sandbox_level in [
+        WindowsSandboxLevel::RestrictedToken,
+        WindowsSandboxLevel::Elevated,
+    ] {
+        let exec_request = transform(&permissions, windows_sandbox_level);
+
+        let deny_write_paths_json = exec_request
+            .command
+            .windows(2)
+            .find_map(|args| (args[0] == "--deny-write-paths-json").then_some(&args[1]))
+            .expect("explicit carveout should be forwarded");
+        let deny_write_paths: Vec<AbsolutePathBuf> =
+            serde_json::from_str(deny_write_paths_json).expect("deny write paths JSON");
+        assert_eq!(deny_write_paths, vec![explicit_carveout.clone()]);
+    }
+
+    for workspace_root in [workspace.path(), secondary_workspace.path()] {
+        for metadata_name in [".git", ".codex", ".agents"] {
+            assert!(!workspace_root.join(metadata_name).exists());
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
 fn transform_for_direct_spawn_windows_materializes_inner_helper() {
     let codex_home = tempfile::TempDir::new().expect("codex home");
     let helper_dir = tempfile::TempDir::new().expect("helper dir");
